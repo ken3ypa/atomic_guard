@@ -253,6 +253,19 @@ module AtomicGuardSharedTests
     assert_equal "[TXN(orders)] -> [IO(bad_http)!] -> [TXN(payments)]", err.timeline.summary
   end
 
+  def test_subscriber_reuses_persistent_subscriptions_across_checks
+    notifier = ActiveSupport::Notifications.notifier
+    AtomicGuard.check { Order.create!(status: "warmup") }
+    before_count = notifier.listeners_for("sql.active_record").size
+
+    10.times do
+      AtomicGuard.check { Order.create!(status: "loop") }
+    end
+
+    after_count = notifier.listeners_for("sql.active_record").size
+    assert_equal before_count, after_count
+  end
+
   def test_ignores_read_only_cte_even_with_write_keyword_in_string_literal
     conn = primary_connection
 

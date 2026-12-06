@@ -3,6 +3,7 @@ require_relative "atomic_guard/errors"
 require_relative "atomic_guard/configuration"
 require_relative "atomic_guard/sql_classifier"
 require_relative "atomic_guard/effect_timeline"
+require_relative "atomic_guard/subscriber"
 require_relative "atomic_guard/boundary"
 require_relative "atomic_guard/middleware"
 require_relative "atomic_guard/hooks/net_http"
@@ -53,8 +54,6 @@ module AtomicGuard
     def record_external_io!(label = "external_io")
       current_boundary&.record_external_io!(label)
     end
-
-    private
 
     def current_boundary
       Thread.current[:atomic_guard_boundaries]&.last

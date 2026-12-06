@@ -1,6 +1,7 @@
 module AtomicGuard
   module SqlClassifier
     LEADING_COMMENT_PATTERN = %r{\A(?:\s|--[^\n]*\n|/\*.*?\*/)+}m
+    FOR_UPDATE_PATTERN = /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b/i
     WRITE_SQL_PATTERN = /\A(?:INSERT|UPDATE|DELETE|REPLACE|MERGE)\b/i
     CTE_START_PATTERN = /\AWITH\b/i
     CTE_WRITE_PATTERN = /
@@ -27,11 +28,11 @@ module AtomicGuard
       return true if WRITE_SQL_PATTERN.match?(trimmed)
       return false unless CTE_START_PATTERN.match?(trimmed)
 
-      CTE_WRITE_PATTERN.match?(strip_literals_and_comments(trimmed))
+      CTE_WRITE_PATTERN.match?(strip_non_write_clauses(trimmed))
     end
 
     def extract_table(sql)
-      cleaned = strip_literals_and_comments(sql)
+      cleaned = strip_non_write_clauses(sql)
       TABLE_EXTRACT_PATTERNS.each do |pattern|
         match = pattern.match(cleaned)
         return match[1] if match
@@ -43,11 +44,12 @@ module AtomicGuard
       sql.sub(LEADING_COMMENT_PATTERN, "")
     end
 
-    def strip_literals_and_comments(sql)
+    def strip_non_write_clauses(sql)
       sql
         .gsub(/--[^\n]*/, " ")
         .gsub(%r{/\*.*?\*/}m, " ")
         .gsub(/'(?:''|[^'])*'/, "''")
+        .gsub(FOR_UPDATE_PATTERN, " ")
     end
   end
 end

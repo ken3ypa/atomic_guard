@@ -1,4 +1,3 @@
-require "active_support/notifications"
 require "active_record"
 
 module AtomicGuard
@@ -11,7 +10,6 @@ module AtomicGuard
       @on_violation = on_violation
       @backtrace_cleaner = backtrace_cleaner
       @external_io_notifications = external_io_notifications
-      @owner_thread = nil
       @parent = nil
       @baseline_by_conn = {}.compare_by_identity
       @frames_by_conn = Hash.new { |h, k| h[k] = [] }.compare_by_identity
@@ -20,30 +18,32 @@ module AtomicGuard
     end
 
     def run
-      @owner_thread = Thread.current
+      Subscriber.ensure_subscribed!(@external_io_notifications)
       snapshot_baselines!
       stack = (Thread.current[:atomic_guard_boundaries] ||= [])
       @parent = stack.last
       stack.push(self)
 
-      subs = subscribe_notifications
       result = yield
       handle_violation(@violation) if @violation
       writes = @timeline.all_writes
       @parent.record_nested_writes(writes) if @parent && !@violation && !writes.empty?
       result
     ensure
-      subs&.each { |sub| ActiveSupport::Notifications.unsubscribe(sub) }
       stack&.pop
     end
 
     def record_external_io!(label)
-      return unless active_on_current_thread?
-
       @timeline.record_external_io(
         label: label,
         inside_transaction: open_transaction_inside_boundary?
       )
+    end
+
+    def handle_external_io_notification(event_name)
+      return unless @external_io_notifications.include?(event_name)
+
+      record_external_io!(event_name)
     end
 
     def record_nested_writes(writes)
@@ -64,28 +64,42 @@ module AtomicGuard
       append_write_to_frame(conn, transaction_key(txn), write_info)
     end
 
-    private
+    def handle_sql(payload)
+      return if skip_sql_payload?(payload)
 
-    def subscribe_notifications
-      subs = []
-      subs << ActiveSupport::Notifications.subscribe("sql.active_record") { |*, payload| handle_sql(payload) }
-      subs << ActiveSupport::Notifications.subscribe("transaction.active_record") { |*, payload| handle_transaction(payload) }
+      sql = payload[:sql].to_s
+      return unless SqlClassifier.write_sql?(sql)
 
-      @external_io_notifications.each do |event_name|
-        subs << ActiveSupport::Notifications.subscribe(event_name) do |*|
-          record_external_io!(event_name) if active_on_current_thread?
-        end
+      table = SqlClassifier.extract_table(sql)
+      return if ignored_table?(table)
+
+      conn = payload[:connection]
+      return unless conn
+
+      record_sql_write(conn, { sql: sql, table: table, location: caller_location })
+    end
+
+    def handle_transaction(payload)
+      return if @violation || AtomicGuard.allowed?
+
+      conn = payload[:connection]
+      return unless conn
+
+      frames = @frames_by_conn[conn]
+      txn_id = payload[:transaction].object_id
+
+      case payload[:outcome]
+      when :restart
+        frames.clear
+      when :rollback
+        idx = frames.rindex { |f| f[:txn_id] == txn_id }
+        frames.slice!(idx..) if idx
+      when :commit
+        handle_commit(conn, frames, txn_id)
       end
-
-      subs
     end
 
-    def active_on_current_thread?
-      return false unless Thread.current.equal?(@owner_thread)
-
-      stack = Thread.current[:atomic_guard_boundaries]
-      stack&.last.equal?(self)
-    end
+    private
 
     def handle_violation(error)
       case @on_violation
@@ -135,22 +149,6 @@ module AtomicGuard
       @baseline_by_conn[conn] ||= { txn: nil, joinable: false }
     end
 
-    def handle_sql(payload)
-      return unless active_on_current_thread?
-      return if skip_sql_payload?(payload)
-
-      sql = payload[:sql].to_s
-      return unless SqlClassifier.write_sql?(sql)
-
-      table = SqlClassifier.extract_table(sql)
-      return if ignored_table?(table)
-
-      conn = payload[:connection]
-      return unless conn
-
-      record_sql_write(conn, { sql: sql, table: table, location: caller_location })
-    end
-
     def skip_sql_payload?(payload)
       @violation || AtomicGuard.allowed? ||
         payload[:name] == "SCHEMA" || payload[:name] == "TRANSACTION" || payload[:cached]
@@ -181,27 +179,6 @@ module AtomicGuard
         frames << frame
       end
       frame[:writes] << write_info
-    end
-
-    def handle_transaction(payload)
-      return unless active_on_current_thread?
-      return if @violation || AtomicGuard.allowed?
-
-      conn = payload[:connection]
-      return unless conn
-
-      frames = @frames_by_conn[conn]
-      txn_id = payload[:transaction].object_id
-
-      case payload[:outcome]
-      when :restart
-        frames.clear
-      when :rollback
-        idx = frames.rindex { |f| f[:txn_id] == txn_id }
-        frames.slice!(idx..) if idx
-      when :commit
-        handle_commit(conn, frames, txn_id)
-      end
     end
 
     def handle_commit(conn, frames, txn_id)
