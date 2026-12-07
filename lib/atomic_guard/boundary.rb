@@ -2,20 +2,22 @@ require "active_record"
 
 module AtomicGuard
   class Boundary
-    attr_reader :ignore_tables, :ignore_writes, :allow_after_external_io, :on_violation, :timeline
+    attr_reader :name, :ignore_tables, :ignore_writes, :allow_after_external_io, :on_violation, :timeline
 
-    def initialize(config:, ignore_tables:, ignore_writes:, allow_after_external_io:, on_violation:)
-      @ignore_tables = ignore_tables
-      @ignore_writes = ignore_writes
-      @allow_after_external_io = allow_after_external_io
-      @on_violation = on_violation
+    def initialize(config:, name: nil, overrides: {})
+      @name = name
+      @ignore_tables = overrides.fetch(:ignore_tables, config.ignore_tables)
+      @ignore_writes = overrides.fetch(:ignore_writes, config.ignore_writes)
+      @allow_after_external_io = overrides.fetch(:allow_after_external_io, config.allow_after_external_io)
+      @on_violation = overrides.fetch(:on_violation, config.on_violation)
       @backtrace_cleaner = config.backtrace_cleaner
       @external_io_notifications = config.external_io_notifications
+      @todo_store = config.todo_store
+      @update_todo = config.update_todo?
       @parent = nil
       @baseline_by_conn = {}.compare_by_identity
       @frames_by_conn = Hash.new { |h, k| h[k] = [] }.compare_by_identity
       @timeline = EffectTimeline.new
-      @violation = nil
     end
 
     def run
@@ -26,9 +28,10 @@ module AtomicGuard
       stack.push(self)
 
       result = yield
-      handle_violation(@violation) if @violation
+      violation = evaluate_violation
+      handle_violation(violation) if violation
       writes = @timeline.all_writes
-      @parent.record_nested_writes(writes) if @parent && !@violation && !writes.empty?
+      @parent.record_nested_writes(writes) if @parent && !violation && !writes.empty?
       result
     ensure
       stack&.pop
@@ -48,13 +51,13 @@ module AtomicGuard
     end
 
     def record_nested_writes(writes)
-      return if @violation || AtomicGuard.allowed?
+      return if AtomicGuard.allowed?
 
-      record_committed_transaction(:nested_boundary, writes)
+      @timeline.record_transaction(kind: :nested_boundary, writes: writes)
     end
 
     def record_joined_write(conn, txn, write_info)
-      return if @violation || AtomicGuard.allowed?
+      return if AtomicGuard.allowed?
 
       base = baseline_for(conn)
       if base[:joinable] && txn.equal?(base[:txn])
@@ -81,7 +84,7 @@ module AtomicGuard
     end
 
     def handle_transaction(payload)
-      return if @violation || AtomicGuard.allowed?
+      return if AtomicGuard.allowed?
 
       conn = payload[:connection]
       return unless conn
@@ -101,6 +104,21 @@ module AtomicGuard
     end
 
     private
+
+    def evaluate_violation
+      worst = @timeline.worst_segment_transactions(allow_after_external_io: @allow_after_external_io)
+      count = worst.size
+
+      if @todo_store && @name && @update_todo
+        @todo_store.record_observation(name: @name, count: count, timeline_summary: @timeline.summary)
+        return nil
+      end
+
+      allowed_max = @todo_store && @name ? @todo_store.max_transactions_for(@name) : 1
+      return nil unless count > allowed_max
+
+      NonAtomicError.new(worst, timeline: @timeline, boundary_name: @name, allowed_max: allowed_max)
+    end
 
     def handle_violation(error)
       case @on_violation
@@ -151,7 +169,7 @@ module AtomicGuard
     end
 
     def skip_sql_payload?(payload)
-      @violation || AtomicGuard.allowed? ||
+      AtomicGuard.allowed? ||
         payload[:name] == "SCHEMA" || payload[:name] == "TRANSACTION" || payload[:cached]
     end
 
@@ -160,7 +178,7 @@ module AtomicGuard
       txn = conn.current_transaction
 
       unless txn.joinable?
-        record_committed_transaction(:autocommit, [write_info])
+        @timeline.record_transaction(kind: :autocommit, writes: [write_info])
         return
       end
 
@@ -191,7 +209,7 @@ module AtomicGuard
       if !current.joinable? || current.equal?(base[:txn])
         all_writes = frames.flat_map { |f| f[:writes] } + writes
         frames.clear
-        record_committed_transaction(:transaction, all_writes) unless all_writes.empty?
+        @timeline.record_transaction(kind: :transaction, writes: all_writes) unless all_writes.empty?
       elsif !writes.empty?
         append_writes_to_parent(frames, transaction_key(current), writes)
       end
@@ -208,14 +226,6 @@ module AtomicGuard
 
     def transaction_key(txn)
       txn.respond_to?(:user_transaction) ? txn.user_transaction.object_id : txn.object_id
-    end
-
-    def record_committed_transaction(kind, writes)
-      @timeline.record_transaction(kind: kind, writes: writes)
-      segment = @timeline.current_segment_transactions(allow_after_external_io: @allow_after_external_io)
-      return unless segment.size > 1
-
-      @violation = NonAtomicError.new(segment, timeline: @timeline)
     end
 
     def ignored_table?(table)

@@ -33,15 +33,24 @@ module AtomicGuard
     end
 
     def current_segment_transactions(allow_after_external_io:)
-      segment = []
+      segments(allow_after_external_io: allow_after_external_io).last || []
+    end
+
+    def worst_segment_transactions(allow_after_external_io:)
+      all = segments(allow_after_external_io: allow_after_external_io)
+      all.max_by(&:size) || []
+    end
+
+    def segments(allow_after_external_io:)
+      result = [[]]
       @events.each do |event|
         if event.type == :txn
-          segment << { kind: event.kind, writes: event.writes }
+          result.last << { kind: event.kind, writes: event.writes }
         elsif allow_after_external_io && event.type == :external_io && !event.inside_transaction
-          segment.clear
+          result << [] unless result.last.empty?
         end
       end
-      segment
+      result
     end
 
     def summary
