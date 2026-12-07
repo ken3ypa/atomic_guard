@@ -100,6 +100,10 @@ end
 config.middleware.use AtomicGuard::Middleware,
   only: ["/orders", "/payments"],
   except: ["/orders/health"]
+
+# If your test environment sets `config.action_dispatch.show_exceptions = :all`,
+# insert before ShowExceptions so NonAtomicError is not turned into a 500 response:
+# config.middleware.insert_before ActionDispatch::ShowExceptions, AtomicGuard::Middleware, only: ["/orders"]
 ```
 
 ### Configuration
@@ -107,6 +111,11 @@ config.middleware.use AtomicGuard::Middleware,
 ```ruby
 AtomicGuard.configure do |config|
   config.ignore_tables = ["audit_logs", /\Aactive_storage_/]
+  config.ignore_writes = [
+    # Skip specific background/tracking writes on otherwise-guarded tables (e.g. Devise trackable)
+    /\AUPDATE [`"]?users[`"]? SET .*sign_in_count/i,
+    ->(sql:, table:) { table == "users" && sql.include?("last_seen_at") }
+  ]
   config.allow_after_external_io = false # default: strict
   config.on_violation = :raise # :raise, :warn, or ->(error) { ... }
 end

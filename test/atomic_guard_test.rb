@@ -348,6 +348,63 @@ module AtomicGuardSharedTests
     end
   end
 
+  def test_ignore_writes_supports_regexp_and_procs
+    order = Order.create!(status: "init")
+
+    assert_atomic(ignore_writes: [/SET "status" = \?/i]) do
+      Order.where(id: order.id).update_all(status: "tracked")
+      Payment.create!(amount: 100)
+    end
+
+    assert_atomic(ignore_writes: [->(sql:, table:) { table == "orders" && sql.include?("UPDATE") }]) do
+      Order.where(id: order.id).update_all(status: "tracked2")
+      Payment.create!(amount: 200)
+    end
+
+    assert_atomic(ignore_writes: [->(sql) { sql.include?("UPDATE") }]) do
+      Order.where(id: order.id).update_all(status: "tracked3")
+      Payment.create!(amount: 300)
+    end
+
+    refute_atomic(ignore_writes: [/sign_in_count/i]) do
+      Order.where(id: order.id).update_all(status: "real_write")
+      Payment.create!(amount: 400)
+    end
+  end
+
+  def test_nested_check_inherits_parent_ignore_writes
+    order = Order.create!(status: "init")
+
+    assert_atomic(ignore_writes: [/UPDATE "orders"/i]) do
+      AtomicGuard.check do
+        Order.where(id: order.id).update_all(status: "tracked")
+        Payment.create!(amount: 100)
+      end
+    end
+  end
+
+  def test_caller_location_resolves_app_frame_even_under_deep_stack
+    cleaner = Object.new
+    cleaner.define_singleton_method(:clean) do |lines|
+      lines.select { |line| line.include?("atomic_guard_test.rb") }
+    end
+    AtomicGuard.config.backtrace_cleaner = cleaner
+
+    recurse = lambda do |depth, &blk|
+      depth <= 0 ? blk.call : recurse.call(depth - 1, &blk)
+    end
+
+    err = assert_raises(AtomicGuard::NonAtomicError) do
+      AtomicGuard.check do
+        recurse.call(80) { Order.create!(status: "deep1") }
+        recurse.call(80) { Payment.create!(amount: 100) }
+      end
+    end
+
+    locations = err.transactions.flat_map { |t| t[:writes].map { |w| w[:location] } }
+    assert(locations.all? { |loc| loc.include?("atomic_guard_test.rb") })
+  end
+
   def test_escape_hatch_allow_multiple_transactions
     assert_atomic do
       AtomicGuard.allow_multiple_transactions do

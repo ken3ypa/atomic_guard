@@ -23,16 +23,16 @@ module AtomicGuard
       @config = Configuration.new
     end
 
-    def check(ignore_tables: nil, allow_after_external_io: nil, on_violation: nil, &)
+    def check(ignore_tables: nil, ignore_writes: nil, allow_after_external_io: nil, on_violation: nil, &)
       return yield if allowed?
 
       defaults = current_boundary || config
       boundary = Boundary.new(
+        config: config,
         ignore_tables: ignore_tables.nil? ? defaults.ignore_tables : ignore_tables,
+        ignore_writes: ignore_writes.nil? ? defaults.ignore_writes : ignore_writes,
         allow_after_external_io: allow_after_external_io.nil? ? defaults.allow_after_external_io : allow_after_external_io,
-        on_violation: on_violation.nil? ? defaults.on_violation : on_violation,
-        backtrace_cleaner: config.backtrace_cleaner,
-        external_io_notifications: config.external_io_notifications
+        on_violation: on_violation.nil? ? defaults.on_violation : on_violation
       )
       boundary.run(&)
     end

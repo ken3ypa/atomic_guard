@@ -2,14 +2,15 @@ require "active_record"
 
 module AtomicGuard
   class Boundary
-    attr_reader :ignore_tables, :allow_after_external_io, :on_violation, :timeline
+    attr_reader :ignore_tables, :ignore_writes, :allow_after_external_io, :on_violation, :timeline
 
-    def initialize(ignore_tables:, allow_after_external_io:, on_violation:, backtrace_cleaner:, external_io_notifications:)
+    def initialize(config:, ignore_tables:, ignore_writes:, allow_after_external_io:, on_violation:)
       @ignore_tables = ignore_tables
+      @ignore_writes = ignore_writes
       @allow_after_external_io = allow_after_external_io
       @on_violation = on_violation
-      @backtrace_cleaner = backtrace_cleaner
-      @external_io_notifications = external_io_notifications
+      @backtrace_cleaner = config.backtrace_cleaner
+      @external_io_notifications = config.external_io_notifications
       @parent = nil
       @baseline_by_conn = {}.compare_by_identity
       @frames_by_conn = Hash.new { |h, k| h[k] = [] }.compare_by_identity
@@ -71,7 +72,7 @@ module AtomicGuard
       return unless SqlClassifier.write_sql?(sql)
 
       table = SqlClassifier.extract_table(sql)
-      return if ignored_table?(table)
+      return if ignored_table?(table) || ignored_write?(sql, table)
 
       conn = payload[:connection]
       return unless conn
@@ -228,13 +229,35 @@ module AtomicGuard
       end
     end
 
+    def ignored_write?(sql, table)
+      @ignore_writes.any? do |matcher|
+        case matcher
+        when Regexp
+          matcher.match?(sql)
+        else
+          write_matcher_matches?(matcher, sql, table)
+        end
+      end
+    end
+
+    def write_matcher_matches?(matcher, sql, table)
+      return false unless matcher.respond_to?(:call)
+
+      params = matcher.respond_to?(:parameters) ? matcher.parameters : matcher.method(:call).parameters
+      if params.any? { |type, _| %i[key keyreq keyrest].include?(type) }
+        !!matcher.call(sql: sql, table: table)
+      else
+        !!matcher.call(sql)
+      end
+    end
+
     def caller_location
       if @backtrace_cleaner
-        cleaned = @backtrace_cleaner.clean(caller(3, 60) || [])
+        cleaned = @backtrace_cleaner.clean(caller(3) || [])
         return cleaned.first if cleaned.first
       end
 
-      locations = caller_locations(3, 60) || []
+      locations = caller_locations(3) || []
       cleaned = locations.reject do |loc|
         path = loc.path.to_s
         path.include?("/atomic_guard/") || path.include?("/gems/") || path.include?("<internal:")
